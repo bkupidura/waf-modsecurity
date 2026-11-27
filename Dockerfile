@@ -1,45 +1,42 @@
-FROM owasp/modsecurity-crs:nginx-alpine
-MAINTAINER Bartosz Kupidura <bartosz@spof.pl>
+# GeoIP DB fetch
+FROM curlimages/curl:8.11.1 AS geoip
+RUN curl -fsSL 'https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-Country.mmdb' \
+        -o /tmp/GeoLite2-Country.mmdb
 
-ENV PARANOIA=1 \
-    ANOMALY_INBOUND=5 \
-    ANOMALY_OUTBOUND=4 \
-    BLOCKING_PARANOIA=1 \
-    NGINX_KEEPALIVE_TIMEOUT=60s \
-    USER=nginx \
-    WORKER_CONNECTIONS=1024 \
-    MODSEC_DEFAULT_PHASE1_ACTION="phase:1,pass,log,tag:'${MODSEC_TAG}'" \
-    MODSEC_DEFAULT_PHASE2_ACTION="phase:2,pass,log,tag:'${MODSEC_TAG}'" \
-    MODSEC_RULE_ENGINE=on \
-    MODSEC_REQ_BODY_ACCESS=on \
-    MODSEC_REQ_BODY_LIMIT=13107200 \
-    MODSEC_REQ_BODY_NOFILES_LIMIT=131072 \
-    MODSEC_RESP_BODY_ACCESS=on \
-    MODSEC_RESP_BODY_LIMIT=1048576 \
-    MODSEC_PCRE_MATCH_LIMIT=100000 \
-    MODSEC_PCRE_MATCH_LIMIT_RECURSION=100000
+# xcaddy build
+FROM caddy:2-builder AS builder
+ENV CGO_ENABLED=0 GOFLAGS=-trimpath
+RUN xcaddy build \
+      --with github.com/corazawaf/coraza-caddy/v2 \
+      --with github.com/mholt/caddy-ratelimit@5625512f24f6f59d6f64fb3aafe5eecff0b286db \
+      --with github.com/davidscarth/caddy-geoip@v1.2.0
 
-USER root
+# record component versions
+RUN <<'EOF'
+set -eu
+info="$(go version -m /usr/bin/caddy)"
+ver() { echo "$info" | awk -v m="$1" '($1=="mod"||$1=="dep"){p=$2;sub(/\/v[0-9]+$/,"",p);if(p==m){print $3;exit}}'; }
+mkdir -p /out/etc/caddy-waf
+cat > /out/etc/caddy-waf/versions.json <<JSON
+{
+  "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "go": "$(go env GOVERSION)",
+  "caddy": "$(ver github.com/caddyserver/caddy)",
+  "coraza_caddy": "$(ver github.com/corazawaf/coraza-caddy)",
+  "coraza": "$(ver github.com/corazawaf/coraza)",
+  "owasp_crs": "$(ver github.com/corazawaf/coraza-coreruleset)",
+  "caddy_ratelimit": "$(ver github.com/mholt/caddy-ratelimit)",
+  "caddy_geoip": "$(ver github.com/davidscarth/caddy-geoip)",
+}
+JSON
+cat /out/etc/caddy-waf/versions.json
+EOF
 
-RUN wget 'https://github.com/P3TERX/GeoLite.mmdb/releases/latest/download/GeoLite2-Country.mmdb' \
-        -O '/etc/modsecurity.d/geolite2-country.mmdb'
+# prepare distroless
+FROM gcr.io/distroless/static-debian12:nonroot AS serve
+LABEL org.opencontainers.image.authors="Bartosz Kupidura <bartosz@spof.pl>"
+COPY --from=builder /usr/bin/caddy             /usr/bin/caddy
+COPY --from=builder /out/etc/caddy-waf/         /etc/caddy-waf/
+COPY --from=geoip   /tmp/GeoLite2-Country.mmdb  /usr/share/GeoIP/GeoLite2-Country.mmdb
 
-RUN rm /etc/modsecurity.d/owasp-crs \
-    && cp -a /opt/owasp-crs/. /etc/modsecurity.d/owasp-crs/
-
-COPY nginx/templates/ /etc/nginx/templates/
-COPY nginx/docker-entrypoint.d/0-move-writables.sh /docker-entrypoint.d/0-move-writables.sh
-COPY nginx/init.sh /init.sh
-
-RUN chmod +x /init.sh /docker-entrypoint.d/0-move-writables.sh
-
-RUN mkdir -p \
-        /usr/local/bootstrap/nginx \
-        /usr/local/bootstrap/modsecurity.d \
-    && cp -a /etc/nginx/. /usr/local/bootstrap/nginx/ \
-    && cp -a /etc/modsecurity.d/. /usr/local/bootstrap/modsecurity.d/ \
-    && chown -R nginx:nginx /usr/local/bootstrap
-
-USER nginx
-
-ENTRYPOINT ["nginx", "-g", "daemon off;"]
+ENTRYPOINT ["/usr/bin/caddy", "run", "--config", "/etc/caddy/caddy.json"]
